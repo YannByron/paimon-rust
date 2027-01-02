@@ -1044,6 +1044,17 @@ impl FormatFileReader for ParquetFormatReader {
         if let Some(file) = &small_file {
             shared_reader = file.clone();
         }
+        let range_reader = if self.metadata_cache_enabled
+            && row_selection.is_some()
+            && file_size > METADATA_SIZE_HINT as u64
+        {
+            SelectedParquetRanges::try_wrap(&shared_reader, file_size)
+        } else {
+            None
+        };
+        if let Some(file) = &range_reader {
+            shared_reader = file.clone();
+        }
         let arrow_file_reader = ArrowFileReader::new(file_size, Arc::clone(&shared_reader))
             .with_metadata_cache_enabled(self.metadata_cache_enabled);
 
@@ -1075,6 +1086,9 @@ impl FormatFileReader for ParquetFormatReader {
         .await?;
         if let Some(file) = small_file {
             file.publish();
+        }
+        if let Some(file) = range_reader {
+            file.enable_pages();
         }
         // Only extraction reads keep Variant metadata dictionary-encoded.
         let variant_schema =
@@ -3287,6 +3301,76 @@ fn metadata_cache(reader: &dyn FileRead) -> Option<Arc<FileMetadataCache<FormatK
         .file_format_metadata_cache()?
         .downcast_ref::<crate::io::FileFormatMetadataCacheContext>()?
         .metadata_cache()
+}
+
+/// Small projected column chunks may be requested on every sparse batch.
+/// Only retain exact post-footer reads under the existing file byte budget.
+struct SelectedParquetRanges {
+    source: Arc<dyn FileRead>,
+    size: u64,
+    file: String,
+    pages: std::sync::atomic::AtomicBool,
+    cache: Arc<FileMetadataCache<FormatKey>>,
+}
+
+impl SelectedParquetRanges {
+    fn try_wrap(source: &Arc<dyn FileRead>, size: u64) -> Option<Arc<Self>> {
+        let cache = metadata_cache(source.as_ref())?;
+        let file = cache.format_file_key(source.as_ref())?;
+        if file.starts_with("path:") {
+            return None;
+        }
+        Some(Arc::new(Self {
+            source: Arc::clone(source),
+            file,
+            size,
+            cache,
+            pages: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    // Byte ranges become eligible only after the footer has parsed successfully.
+    fn enable_pages(&self) {
+        self.pages.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[async_trait]
+impl FileRead for SelectedParquetRanges {
+    async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+        let length = range.end.saturating_sub(range.start);
+        if length == 0
+            || range.end > self.size
+            || length > (256 * 1024).min(self.cache.max_bytes() as u64 / 8)
+            || !self.pages.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return self.source.read(range).await;
+        }
+        let key = FormatKey::ParquetRange {
+            file: self.file.clone(),
+            size: self.size,
+            start: range.start,
+            end: range.end,
+        };
+        if let Some(bytes) = self.cache.file_bytes(&key) {
+            return Ok(bytes);
+        }
+        let bytes = self.source.read(range).await?;
+        if bytes.len() as u64 == length {
+            // A borrowed slice could pin the full response buffer in the cache.
+            self.cache
+                .insert_file_bytes(key, self.file.len(), Bytes::copy_from_slice(&bytes));
+        }
+        Ok(bytes)
+    }
+
+    fn cache_key(&self) -> Option<&str> {
+        self.source.cache_key()
+    }
+
+    fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.source.file_format_metadata_cache()
+    }
 }
 
 /// Sparse reads of small files can already have fetched every page with the
@@ -6799,6 +6883,66 @@ mod tests {
             .with_metadata_cache(tracker.metadata_cache.clone().unwrap());
         read_selected_ids(&parallel, &other).await;
         assert_eq!(other.read_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn selected_parquet_ranges_reuse_only_small_reads_for_the_same_file() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8192, 65_536, EnabledStatistics::Chunk, false).await,
+        );
+        assert!(data.len() > super::METADATA_SIZE_HINT);
+        let reader = ParquetFormatReader::default();
+        let tracker = TrackingFileRead::new(data.clone()).with_cache_key("bucket-a\0large.parquet");
+        read_selected_ids(&reader, &tracker).await;
+        let initial = tracker.read_count();
+        assert!(initial > 1);
+        read_selected_ids(&reader, &tracker).await;
+        assert_eq!(tracker.read_count(), initial);
+        let other = TrackingFileRead::new(data)
+            .with_cache_key("bucket-b\0large.parquet")
+            .with_metadata_cache(tracker.metadata_cache.clone().unwrap());
+        read_selected_ids(&reader, &other).await;
+        assert_eq!(other.read_count(), initial);
+    }
+
+    #[tokio::test]
+    async fn selected_parquet_ranges_respect_file_identity_and_cache_budget() {
+        use crate::io::FileRead;
+        let size = super::METADATA_SIZE_HINT as u64 + 1;
+        let tracker = TrackingFileRead::new(Bytes::from(vec![7; size as usize]))
+            .with_cache_key("bucket\0immutable.parquet")
+            .with_metadata_cache_max_bytes(4096);
+        let source: Arc<dyn FileRead> = Arc::new(tracker.clone());
+        let ranges = super::SelectedParquetRanges::try_wrap(&source, size).unwrap();
+        // Do not retain data from the footer parsing phase.
+        ranges.read(0..512).await.unwrap();
+        ranges.enable_pages();
+        ranges.read(0..512).await.unwrap();
+        ranges.read(0..512).await.unwrap();
+        assert_eq!(tracker.read_count(), 2);
+        assert_eq!(tracker.resident_bytes.load(AtomicOrdering::SeqCst), 0);
+
+        // Neither a different length nor an overlapping request is an exact hit.
+        let other = super::SelectedParquetRanges::try_wrap(&source, size + 1).unwrap();
+        other.enable_pages();
+        other.read(0..512).await.unwrap();
+        ranges.read(1..512).await.unwrap();
+        assert_eq!(tracker.read_count(), 4);
+        // 513 bytes exceeds one eighth of this cache's budget.
+        for _ in 0..2 {
+            ranges.read(0..513).await.unwrap();
+        }
+        assert_eq!(tracker.read_count(), 6);
+
+        for i in 1..=10 {
+            ranges.read(i * 512..(i + 1) * 512).await.unwrap();
+        }
+        assert!(ranges.cache.retained_bytes() <= 4096);
+        ranges.read(0..512).await.unwrap();
+        assert_eq!(tracker.read_count(), 17);
+
+        let path_only: Arc<dyn FileRead> = Arc::new(tracker.with_cache_key("path:/file.parquet"));
+        assert!(super::SelectedParquetRanges::try_wrap(&path_only, size).is_none());
     }
 
     #[tokio::test]

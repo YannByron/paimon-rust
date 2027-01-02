@@ -48,6 +48,12 @@ pub(crate) enum FormatKey {
         file: String,
         size: u64,
     },
+    ParquetRange {
+        file: String,
+        size: u64,
+        start: u64,
+        end: u64,
+    },
 }
 
 // The result type is part of the key. Different decoders can safely address
