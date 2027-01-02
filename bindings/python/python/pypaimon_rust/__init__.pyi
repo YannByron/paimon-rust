@@ -817,8 +817,10 @@ class TableRead:
         """Return complete files covering this projection by name, or None if table processing is required."""
         ...
     def read_row_ids(self, plan: Plan, row_ids: Sequence[int] | pyarrow.Array | pyarrow.ChunkedArray, *,
-                     parallelism: Optional[int] = None, blob_parallelism: Optional[int] = None) -> RecordBatchReader:
+                     parallelism: Optional[int] = None, blob_parallelism: Optional[int] = None,
+                     binary_views: bool = False) -> RecordBatchReader:
         """Gather a selected plan in request order, including duplicates.
+        Set binary_views=True to return eligible top-level LargeBinary columns as BinaryView.
         The physical _ROW_ID is only returned when explicitly projected.
         Use RowIdReadIndex.select(row_ids, exact=True) to restrict a dataset before reading.
         Missing or filtered rows raise KeyError in first-request order.

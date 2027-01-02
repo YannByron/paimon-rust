@@ -1610,6 +1610,7 @@ impl PyTableRead {
         row_ids: &Bound<'_, PyAny>,
         parallelism: Option<usize>,
         blob_parallelism: Option<usize>,
+        binary_views: bool,
     ) -> PyResult<PyRecordBatchReader> {
         let requested =
             crate::arrow_input::row_id_chunks(row_ids, crate::arrow_input::RowIdInput::Integers)?;
@@ -1652,19 +1653,8 @@ impl PyTableRead {
         let column = schema
             .index_of(ROW_ID_FIELD_NAME)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        if hidden {
-            let mut output = schema.as_ref().clone();
-            output.fields = output
-                .fields
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != column)
-                .map(|(_, field)| field.clone())
-                .collect();
-            schema = Arc::new(output);
-        }
         let batches = py.detach(|| -> PyResult<Vec<RecordBatch>> {
-            let input = runtime()
+            let mut input = runtime()
                 .block_on(stream.try_collect::<Vec<_>>())
                 .map_err(to_py_err)?;
             let ids = input
@@ -1684,6 +1674,9 @@ impl PyTableRead {
                         .map(move |(row, id)| (id, (batch, row)))
                 }),
             )?;
+            if binary_views {
+                prepare_binary_views(&mut schema, &mut input)?;
+            }
             let mut out = Vec::new();
             if !indices.is_empty() {
                 crate::batch_shuffle::gather(
@@ -1701,6 +1694,17 @@ impl PyTableRead {
             }
             Ok(out)
         })?;
+        if hidden {
+            let mut output = schema.as_ref().clone();
+            output.fields = output
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != column)
+                .map(|(_, field)| field.clone())
+                .collect();
+            schema = Arc::new(output);
+        }
         Ok(PyRecordBatchReader::from_py_stream(
             schema,
             Box::pin(futures::stream::iter(batches.into_iter().map(Ok))),
@@ -1817,7 +1821,7 @@ impl PyTableRead {
         blob_parallelism: Option<isize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let workers = workers("blob_parallelism", blob_parallelism)?;
-        let reader = self.gather_row_ids(py, plan, row_ids, None, workers)?;
+        let reader = self.gather_row_ids(py, plan, row_ids, None, workers, false)?;
         collect_arrow(
             py,
             self.project_output(reader, self.include_row_kind.then_some("_row_kind"))?,
@@ -1865,7 +1869,8 @@ impl PyTableRead {
     }
 
     /// Gather a preselected plan in request order. Repeated IDs share the physical read.
-    #[pyo3(signature = (plan, row_ids, *, parallelism=None, blob_parallelism=None))]
+    /// Set binary_views=True to gather eligible LargeBinary columns by reference.
+    #[pyo3(signature = (plan, row_ids, *, parallelism=None, blob_parallelism=None, binary_views=false))]
     fn read_row_ids(
         &self,
         py: Python<'_>,
@@ -1873,8 +1878,16 @@ impl PyTableRead {
         row_ids: &Bound<'_, PyAny>,
         parallelism: Option<usize>,
         blob_parallelism: Option<usize>,
+        binary_views: bool,
     ) -> PyResult<PyRecordBatchReader> {
-        let reader = self.gather_row_ids(py, plan, row_ids, parallelism, blob_parallelism)?;
+        let reader = self.gather_row_ids(
+            py,
+            plan,
+            row_ids,
+            parallelism,
+            blob_parallelism,
+            binary_views,
+        )?;
         self.project_output(reader, self.include_row_kind.then_some("rowkind"))
     }
 
@@ -2460,6 +2473,40 @@ impl PyPlan {
 #[pyclass(name = "RowIdPlan", module = "pypaimon_rust")]
 pub struct PyRowIdPlan {
     pub(crate) inner: Arc<paimon::table::RowIdPlan>,
+}
+
+/// Arrow interleaves BinaryView descriptors while retaining the input buffers.
+/// Choose one representation per column across all batches, including empty reads.
+fn prepare_binary_views(schema: &mut SchemaRef, batches: &mut [RecordBatch]) -> PyResult<()> {
+    use arrow::array::{AsArray, BinaryViewArray};
+    use arrow::datatypes::DataType as ArrowType;
+
+    let mut fields = schema.fields.to_vec();
+    let mut selected = Vec::new();
+    for (i, field) in fields.iter_mut().enumerate() {
+        // A view stores its offset and length in signed 32-bit fields.
+        if field.data_type() == &ArrowType::LargeBinary
+            && batches
+                .iter()
+                .all(|batch| batch.column(i).as_binary::<i64>().values().len() <= i32::MAX as usize)
+        {
+            Arc::make_mut(field).set_data_type(ArrowType::BinaryView);
+            selected.push(i);
+        }
+    }
+    if selected.is_empty() {
+        return Ok(());
+    }
+    Arc::make_mut(schema).fields = fields.into();
+    for batch in batches {
+        let mut columns = batch.columns().to_vec();
+        for &i in &selected {
+            columns[i] = Arc::new(BinaryViewArray::from(columns[i].as_binary::<i64>()));
+        }
+        *batch = RecordBatch::try_new(schema.clone(), columns)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    }
+    Ok(())
 }
 
 fn row_id_positions<T: Copy>(
@@ -3105,6 +3152,39 @@ mod tests {
     use pyo3::types::PyList;
 
     use super::*;
+
+    #[test]
+    fn gather_views_retain_sliced_buffers_across_batches() {
+        use arrow::array::{AsArray, LargeBinaryArray};
+
+        let mut input: Vec<_> = [b'a', b'b']
+            .into_iter()
+            .map(|byte| {
+                let values = LargeBinaryArray::from(vec![b"skip".as_slice(), &[byte; 32]]);
+                RecordBatch::try_from_iter([("photo", Arc::new(values) as arrow::array::ArrayRef)])
+                    .unwrap()
+                    .slice(1, 1)
+            })
+            .collect();
+        let address = |i: usize| input[i].column(0).as_binary::<i64>().value(0).as_ptr();
+        let expected = [address(1), address(0), address(1)];
+        let mut schema = input[0].schema();
+        prepare_binary_views(&mut schema, &mut input).unwrap();
+        let mut out = Vec::new();
+        crate::batch_shuffle::gather(
+            &input.iter().collect::<Vec<_>>(),
+            &[(1, 0), (0, 0), (1, 0)],
+            &mut out,
+            None,
+        )
+        .unwrap();
+        drop(input);
+        let views = out[0].column(0).as_binary_view();
+        for (i, ptr) in expected.into_iter().enumerate() {
+            assert_eq!(views.value(i).as_ptr(), ptr);
+        }
+        assert_eq!(views.value(0), &[b'b'; 32]);
+    }
 
     fn policy_table(schema: TableSchema) -> Table {
         Table::new(

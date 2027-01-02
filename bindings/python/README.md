@@ -235,6 +235,13 @@ On a row-tracked table, `read.read_row_ids(plan, ids)` accepts integer sequences
 and Arrow integer arrays or chunked arrays. It preserves request order and
 duplicates. A missing or filtered row raises `KeyError`.
 
+For Arrow consumers that support `pa.binary_view()`, pass `binary_views=True`
+to `read_row_ids` to reorder large payloads by reference. Each top-level
+`large_binary` column uses views if all its input value buffers fit signed
+32-bit offsets. Larger columns keep their original type. Views can retain the
+source buffers until the result is released, so use a plan selected for the
+requested IDs. The default output types are unchanged.
+
 For physical file groups on a row-tracked table, start with an unlimited
 `plan(all_files=True)`. Each file covers `first_row_id` through
 `first_row_id + row_count - 1`, inclusive. Merge overlapping ranges across

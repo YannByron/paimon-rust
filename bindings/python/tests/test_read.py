@@ -1449,6 +1449,43 @@ def test_indexed_read_checks_membership_before_opening_data_files(tmp_path):
         index.select(pa.array([0, 9]), exact=True)
 
 
+def test_row_id_gather_binary_views(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    builder = table.new_read_builder().with_projection(["payload", "id"])
+    read = builder.new_read()
+    empty = read.read_row_ids(builder.new_scan().plan(), [], binary_views=True)
+    assert empty.schema.field("payload").type == pa.binary_view()
+    assert list(empty) == []
+
+    payloads = [b"a" * 32, None, b"b" * 64, b"short"]
+    for start in (0, 2):
+        write = table.new_batch_write_builder()
+        writer = write.new_write()
+        writer.write_arrow(pa.record_batch([pa.array([start, start + 1], pa.int32()),
+                                            pa.array(payloads[start:start + 2], pa.large_binary())],
+                                           names=["id", "payload"]))
+        write.new_commit().commit(writer.prepare_commit())
+
+    plan = table.new_read_builder().new_scan().plan()
+    ids = [2, 1, 3, 0, 2]
+    expected = {"payload": [payloads[i] for i in ids], "id": ids}
+    original = pa.RecordBatchReader.from_stream(read.read_row_ids(plan, ids)).read_all()
+    assert original.schema.field("payload").type == pa.large_binary()
+    assert original.to_pydict() == expected
+    views = pa.RecordBatchReader.from_stream(read.read_row_ids(plan, ids, binary_views=True)).read_all()
+    assert views.schema.equals(empty.schema)
+    assert views.to_pydict() == expected
+    assert read._read_row_ids(plan, ids).schema.equals(original.schema)
+    with pytest.raises(KeyError, match=r"Row IDs not found: \[7\]"):
+        read.read_row_ids(plan, [7], binary_views=True)
+
+
 def test_row_id_gather_reads_only_the_supplied_plan(tmp_path):
     table = _make_append_position_table(str(tmp_path), row_tracking=True)
     builder = table.new_read_builder().with_projection(["id"])
