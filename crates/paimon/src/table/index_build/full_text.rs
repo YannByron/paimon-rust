@@ -59,6 +59,7 @@ pub(in crate::table) async fn write_payload(
 
     finish(writer, output).await?;
     Ok(Some(IndexPayload {
+        file_size: None,
         row_count: cursor.row_count,
         index_meta,
     }))

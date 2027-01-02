@@ -33,6 +33,7 @@ use std::io::{self, Write};
 pub(crate) struct BitmapWriteResult {
     pub(crate) meta: BTreeIndexMeta,
     pub(crate) row_count: u64,
+    pub(crate) file_size: u64,
 }
 
 pub(crate) struct BitmapGlobalIndexWriter<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> {
@@ -203,9 +204,11 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BitmapIndexBuilder<F> {
             section.write_posting(key, &bitmap)?;
         }
         section.finish(nulls, non_nulls)?;
+        let file_size = section.output.position();
         Ok((
             Bytes::from(section.output.bytes),
             BitmapWriteResult {
+                file_size,
                 meta: BTreeIndexMeta::new(
                     self.first_key,
                     self.last_key,
@@ -299,6 +302,7 @@ pub(super) async fn write_sorted_bitmap_file(
     Ok(BitmapWriteResult {
         meta: BTreeIndexMeta::new(first_key, current_key, !null_rows.is_empty()),
         row_count: source_row_count.unwrap_or(row_count),
+        file_size: section.output.position(),
     })
 }
 
@@ -586,6 +590,7 @@ mod tests {
         let input = io.new_input(path).unwrap();
         let length = input.metadata().await.unwrap().size;
         assert!(length > 1024 * 1024);
+        assert_eq!(written.file_size, length);
         let reader = BitmapGlobalIndexReader::open(Box::new(input.reader().await.unwrap()), length)
             .await
             .unwrap();
@@ -633,6 +638,7 @@ mod tests {
         assert!(!written.meta.has_nulls);
         let bytes = Bytes::from(output.0.concat());
         let length = bytes.len() as u64;
+        assert_eq!(written.file_size, length);
         let reader = BitmapGlobalIndexReader::open(Box::new(BytesFileRead(bytes)), length)
             .await
             .unwrap();

@@ -230,6 +230,7 @@ impl ScalarWriter {
             }
         };
         Ok(IndexPayload {
+            file_size: None,
             row_count,
             index_meta: Descriptor {
                 role,

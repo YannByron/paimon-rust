@@ -253,6 +253,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         .write(self.table, |output| async move {
             serialize_writer(writer, output).await?;
             Ok(Some(IndexPayload {
+                file_size: None,
                 row_count,
                 index_meta: b"{}".to_vec(),
             }))

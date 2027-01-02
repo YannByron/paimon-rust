@@ -46,6 +46,8 @@ use tokio::io::AsyncReadExt;
 const COPY_BUFFER_SIZE: usize = 1024 * 1024;
 
 pub(in crate::table) struct IndexPayload {
+    /// Exact encoded byte count from the closed writer, if available.
+    pub file_size: Option<u64>,
     pub row_count: i64,
     pub index_meta: Vec<u8>,
 }
@@ -125,8 +127,11 @@ impl IndexFileWriter {
             let Some(payload) = build(table.file_io().new_output(&self.path)?).await? else {
                 return Ok(None);
             };
-            self.meta.file_size =
-                i64::try_from(table.file_io().get_status(&self.path).await?.size).map_err(error)?;
+            let file_size = match payload.file_size {
+                Some(size) => size,
+                None => table.file_io().get_status(&self.path).await?.size,
+            };
+            self.meta.file_size = i64::try_from(file_size).map_err(error)?;
             self.meta.row_count = payload.row_count;
             self.meta
                 .global_index_meta

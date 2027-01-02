@@ -459,6 +459,7 @@ impl VindexIndexBuildBuilder<'_> {
                     None => output.write(bytes).await?,
                 }
                 Ok(Some(IndexPayload {
+                    file_size: None,
                     row_count,
                     index_meta,
                 }))

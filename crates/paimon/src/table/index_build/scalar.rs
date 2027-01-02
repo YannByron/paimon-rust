@@ -118,9 +118,11 @@ pub(in crate::table) async fn write_payload(
     };
     let codec = if kind == "btree" { "btree" } else { "bitmap" };
     let (cmp, serialize) = make_index_key_codec(codec, key_type);
-    let (written, index_meta) = match &options.write {
+    let (written, index_meta, file_size) = match &options.write {
         WriteOptions::FM(options) => {
-            write_fm(batches, output, fields[0], range, serialize, *options).await?
+            let (written, meta) =
+                write_fm(batches, output, fields[0], range, serialize, *options).await?;
+            (written, meta, None)
         }
         WriteOptions::Sorted(write) => {
             let mut rows = collect_sorted_rows(
@@ -150,13 +152,21 @@ pub(in crate::table) async fn write_payload(
                     writer.write(key.as_deref(), id).await.map_err(error)?;
                 }
                 let result = writer.finish().await.map_err(error)?;
-                (result.row_count, result.meta.serialize())
+                (
+                    result.row_count,
+                    result.meta.serialize(),
+                    Some(result.file_size),
+                )
             } else if let Some(keys) = &options.array_row_keys {
                 let result =
                     write_sorted_bitmap_file(output.as_mut(), rows, write, Some(count as u64))
                         .await?;
                 output.close().await?;
-                (result.row_count, keys.metadata(result.meta.serialize()))
+                (
+                    result.row_count,
+                    keys.metadata(result.meta.serialize()),
+                    Some(result.file_size),
+                )
             } else {
                 let mut writer = BitmapGlobalIndexWriter::with_compression_level(
                     output,
@@ -180,7 +190,11 @@ pub(in crate::table) async fn write_payload(
                     writer.finish().await
                 }
                 .map_err(error)?;
-                (result.row_count, result.meta.serialize())
+                (
+                    result.row_count,
+                    result.meta.serialize(),
+                    Some(result.file_size),
+                )
             }
         }
     };
@@ -191,6 +205,7 @@ pub(in crate::table) async fn write_payload(
         });
     }
     Ok(IndexPayload {
+        file_size,
         row_count: count,
         index_meta,
     })

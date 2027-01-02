@@ -324,6 +324,7 @@ pub(in crate::table) async fn write_payload(
     let trained = spill.train(options, false).await?;
     serialize_writer(trained.writer, output).await?;
     Ok(Some(IndexPayload {
+        file_size: None,
         row_count,
         index_meta: b"{}".to_vec(),
     }))

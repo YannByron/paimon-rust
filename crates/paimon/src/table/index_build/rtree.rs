@@ -84,6 +84,7 @@ pub(in crate::table) async fn write_payload(
         .await
         .map_err(error)?
         .map(|file| IndexPayload {
+            file_size: None,
             row_count: next,
             index_meta: file.footer.to_vec(),
         }))

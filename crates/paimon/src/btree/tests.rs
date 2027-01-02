@@ -79,10 +79,42 @@ async fn write_and_open<F: Fn(&[u8], &[u8]) -> crate::Result<std::cmp::Ordering>
 ) -> BTreeIndexReader<F> {
     let data = Bytes::from(buf.to_vec());
     let file_size = data.len() as u64;
+    assert_eq!(result.file_size, file_size);
     let reader: Box<dyn crate::io::FileRead> = Box::new(BytesFileRead(data));
     BTreeIndexReader::open(reader, file_size, &result.meta, cmp)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn encoded_size_is_only_returned_after_a_successful_close() {
+    let buf = VecFileWrite::new();
+    let writer = BTreeIndexWriter::new(Box::new(buf.clone()), 64, BlockCompressionType::None);
+    let empty = writer.finish().await.unwrap();
+    assert_eq!(empty.row_count, 0);
+    assert_eq!(empty.file_size, buf.to_vec().len() as u64);
+
+    struct FailClose;
+
+    #[async_trait::async_trait]
+    impl crate::io::FileWrite for FailClose {
+        async fn write(&mut self, _: Bytes) -> crate::Result<()> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> crate::Result<()> {
+            Err(crate::Error::UnexpectedError {
+                message: "injected close failure".into(),
+                source: None,
+            })
+        }
+    }
+
+    let writer = BTreeIndexWriter::new(Box::new(FailClose), 64, BlockCompressionType::None);
+    let Err(error) = writer.finish().await else {
+        panic!("a failed close must not publish an index size");
+    };
+    assert!(error.to_string().contains("injected close failure"));
 }
 
 #[tokio::test]

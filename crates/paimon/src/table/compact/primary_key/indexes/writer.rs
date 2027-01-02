@@ -221,6 +221,7 @@ pub(super) async fn build(
                         // coverage; readers never open its native payload.
                         output.write(bytes::Bytes::new()).await?;
                         index_build::IndexPayload {
+                            file_size: None,
                             row_count: 0,
                             index_meta: Vec::new(),
                         }

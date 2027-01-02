@@ -56,6 +56,8 @@ pub struct BTreeWriteResult {
     pub meta: BTreeIndexMeta,
     /// Total row count written.
     pub row_count: u64,
+    /// Encoded length including the footer.
+    pub(crate) file_size: u64,
 }
 
 impl BTreeIndexWriter<fn(&[u8], &[u8]) -> crate::Result<Ordering>> {
@@ -241,7 +243,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexWriter<F> {
     }
 
     /// Finish writing: flush remaining data, write footer, close the file.
-    /// Returns the index meta and row count.
+    /// Returns the index metadata and row count once the output is closed.
     pub async fn finish(mut self) -> io::Result<BTreeWriteResult> {
         // Flush remaining row ids
         self.flush_row_ids().await?;
@@ -265,7 +267,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexWriter<F> {
         let footer_bytes = footer.write_footer();
         self.sst_writer.write_raw(&footer_bytes).await?;
 
-        // Close the underlying writer
+        let file_size = self.sst_writer.position();
         self.sst_writer.close().await?;
 
         // Build meta
@@ -278,6 +280,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexWriter<F> {
         Ok(BTreeWriteResult {
             meta,
             row_count: self.row_count,
+            file_size,
         })
     }
 }
