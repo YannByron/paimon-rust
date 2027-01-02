@@ -1533,9 +1533,28 @@ impl PyTableRead {
             owned = extract_splits(splits, convert.as_ref())?;
             owned.as_slice()
         };
+        let mut read = self.configured_read()?.with_ordered(ordered);
+        // Only full streaming reads can use this policy. A row-ID gather
+        // shares read_splits but restores a different output order.
+        let automatic = if splits.len() > 1
+            && row_kind.is_none()
+            && !self.config.update_read
+            && self.config.filter.is_none()
+            && self.config.limit.is_none()
+            && blob_parallelism.is_none()
+            && self.blob_parallelism.is_none()
+        {
+            py.detach(|| default_blob_scan_workers(&read, splits, parallelism))
+        } else {
+            None
+        };
+        if automatic.is_some() {
+            read = read.with_auto_blob_scan_prefix();
+        }
+        let parallelism = automatic.or(parallelism);
         let stream = self.read_splits(
             py,
-            self.configured_read()?.with_ordered(ordered),
+            read,
             splits,
             parallelism,
             blob_parallelism,
@@ -1581,6 +1600,27 @@ impl PyTableRead {
             paimon::table::internal::read_arrow(&read, &splits, include_row_kind).map_err(to_py_err)
         })
     }
+}
+
+fn default_blob_scan_workers(
+    read: &TableRead<'_>,
+    splits: &[DataSplit],
+    explicit: Option<usize>,
+) -> Option<usize> {
+    if explicit.is_some()
+        || read
+            .table()
+            .schema()
+            .core_options()
+            .read_parallelism()
+            .ok()?
+            .is_some()
+        || !paimon::table::internal::supports_blob_scan_prefix(read, splits)
+    {
+        return None;
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    Some(cpus.min(splits.len()).min(DEFAULT_BLOB_SPLIT_PARALLELISM))
 }
 
 fn workers(name: &str, value: Option<isize>) -> PyResult<Option<usize>> {
@@ -1915,7 +1955,9 @@ impl PyTableRead {
     ///
     /// By default, Data Evolution BLOB batch reads without a limit can run in
     /// parallel when a filter is set or every split has a row selection.
-    /// Set parallelism to a positive worker count to override.
+    /// Large aligned Parquet/BLOB pairs can also stream a full scan in
+    /// parallel, returning a small initial batch before the rest of the file.
+    /// Explicit split or BLOB parallelism preserves whole-file scheduling.
     /// Ready groups return first. Set ordered=True to preserve split order
     /// and disable background Parquet prefetch. close() cancels pending reads.
     #[pyo3(signature = (splits, *, parallelism=None, ordered=false, blob_parallelism=None, include_row_kind=None))]
@@ -3859,5 +3901,63 @@ assert reference() is None
         worker.join().unwrap();
         assert!(matches!(reader.next_record_batch(), Ok(None)));
         reader.close_reader();
+    }
+
+    #[test]
+    fn automatic_full_scan_requires_budgeted_aligned_blob_pairs() {
+        let table = policy_table(policy_blob_schema());
+        let mut data = policy_file("data.parquet", 4096, Some(&["id"]));
+        let mut image = policy_file("image.blob", 64 << 20, Some(&["image"]));
+        data.row_count = 1024;
+        image.row_count = data.row_count;
+        let split = policy_split(vec![data.clone(), image.clone()]);
+        let splits = vec![split.clone(); 5];
+        let read = table.new_read_builder().new_read().unwrap();
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(
+            default_blob_scan_workers(&read, &splits, None),
+            Some(cpus.min(5))
+        );
+        assert_eq!(default_blob_scan_workers(&read, &splits[..1], None), None);
+        for workers in [1, 4] {
+            assert_eq!(
+                default_blob_scan_workers(&read, &splits, Some(workers)),
+                None
+            );
+            let configured =
+                table.copy_with_options([("read.parallelism".into(), workers.to_string())].into());
+            let configured_read = configured.new_read_builder().new_read().unwrap();
+            assert_eq!(
+                default_blob_scan_workers(&configured_read, &splits, None),
+                None
+            );
+        }
+        let limited = table.copy_with_options(
+            [(
+                "read.blob.output.max-buffered-bytes".into(),
+                "128 mb".into(),
+            )]
+            .into(),
+        );
+        let small_budget = limited.new_read_builder().new_read().unwrap();
+        assert_eq!(
+            default_blob_scan_workers(&small_budget, &splits, None),
+            None
+        );
+        let descriptors =
+            table.copy_with_options([("blob-as-descriptor".into(), "true".into())].into());
+        let read_desc = descriptors.new_read_builder().new_read().unwrap();
+        assert_eq!(default_blob_scan_workers(&read_desc, &splits, None), None);
+        let selected = policy_split_builder(vec![data.clone(), image.clone()])
+            .with_row_ranges(vec![RowRange::new(0, 10)])
+            .build()
+            .unwrap();
+        assert_eq!(
+            default_blob_scan_workers(&read, &[split.clone(), selected], None),
+            None
+        );
+        image.first_row_id = Some(100);
+        let mixed = [split, policy_split(vec![data, image])];
+        assert_eq!(default_blob_scan_workers(&read, &mixed, None), None);
     }
 }

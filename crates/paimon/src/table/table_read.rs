@@ -286,6 +286,17 @@ impl<'a> TableRead<'a> {
         self
     }
 
+    /// Enable short initial batches for automatically scheduled BLOB scans.
+    /// Explicit worker counts keep the original split boundaries and fanout.
+    #[cfg(any(test, feature = "internal-api"))]
+    #[doc(hidden)]
+    pub fn with_auto_blob_scan_prefix(mut self) -> Self {
+        if let TableReadKind::Paimon(read) = &mut self.kind {
+            read.auto_blob_scan_prefix = true;
+        }
+        self
+    }
+
     /// Read independent splits concurrently, with at most one ready batch per worker.
     ///
     /// Applies to [`Self::to_arrow`] and [`Self::to_arrow_with_row_kind`] on
@@ -801,6 +812,7 @@ struct PaimonTableRead<'a> {
     update_read: bool,
     defer_external_blobs: bool,
     budget_split_output: bool,
+    auto_blob_scan_prefix: bool,
     #[cfg(feature = "internal-api")]
     shared_files: Option<Arc<index_batch::SharedFiles>>,
 }
@@ -895,6 +907,93 @@ fn may_read_blob_ranges(
     })
 }
 
+const BLOB_PREFIX_ROWS: i64 = 64;
+
+// Narrowing a split can enable ROW sidecars and change the selection
+// semantics of incremental reads. Only partition whole, aligned files.
+pub(super) fn supports_blob_prefix(
+    fields: &[DataField],
+    splits: &[DataSplit],
+    batch_size: usize,
+    budget: u64,
+) -> bool {
+    const LARGE_BLOB_BYTES: i64 = 32 << 20;
+
+    let eligible = |split: &DataSplit| {
+        let [left, right] = split.data_files() else {
+            return false;
+        };
+        let (blob, data) = if left.file_name.ends_with(".blob") {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        !split.is_streaming()
+            && !split.query_auth_required()
+            && split.diff_before.is_none()
+            && split.row_ranges().is_none()
+            && split.scores().is_none()
+            && split.data_deletion_files().is_none()
+            && blob.file_name.ends_with(".blob")
+            && !blob.extra_files.iter().any(|name| name.ends_with(".row"))
+            && blob.file_size >= LARGE_BLOB_BYTES
+            // Each of the three initial portions is charged as a whole file.
+            && blob.file_size as u64 <= budget / 3
+            && blob.row_count > 2 * BLOB_PREFIX_ROWS
+            && blob.first_row_id.is_some_and(|id| id >= 0 && id.checked_add(blob.row_count).is_some())
+            && data.row_count == blob.row_count
+            && data.first_row_id == blob.first_row_id
+            && super::source::is_data_evolution_normal_file(data)
+            && data.file_name.ends_with(".parquet")
+            && DataEvolutionReader::supports_split_output_budget(split)
+    };
+    !splits.is_empty()
+        && batch_size > (2 * BLOB_PREFIX_ROWS) as usize
+        && splits.iter().all(eligible)
+        // BLOB permits do not cover variable-length companion columns.
+        && fields.iter().all(|field| {
+            matches!(field.data_type(), DataType::Blob(_) | DataType::Boolean(_))
+                || crate::arrow::paimon_type_to_arrow(field.data_type())
+                    .is_ok_and(|ty| ty.primitive_width().is_some())
+        })
+}
+
+/// Start with a short batch and rapidly increase the amount of work.
+/// Only the first two files need extra splits, even in a long ordered scan.
+/// The caller has already checked their row-ID arithmetic and alignment.
+fn blob_prefix_parts(splits: &[DataSplit], batch_size: usize) -> Vec<DataSplit> {
+    use crate::table::RowRange;
+    const NEXT: i64 = 4 * BLOB_PREFIX_ROWS;
+    let ramp = splits[0].data_files()[0].row_count >= 2 * (BLOB_PREFIX_ROWS + NEXT)
+        && batch_size > NEXT as usize;
+    let mut parts = Vec::with_capacity(splits.len() + 3);
+    let lookahead = ramp
+        && splits
+            .get(1)
+            .is_some_and(|s| s.data_files()[0].row_count >= 2 * NEXT);
+    let consumed = if lookahead { 2 } else { 1 };
+    for (index, split) in splits[..consumed].iter().enumerate() {
+        let file = &split.data_files()[0];
+        let start = file.first_row_id.expect("aligned BLOB file");
+        let mut offset = start;
+        let mut emit_until = |end| {
+            let range = RowRange::new(offset, end - 1);
+            parts.push(split.clone().with_selected_row_ranges(vec![range]));
+            offset = end;
+        };
+        let first_rows = if index == 0 { BLOB_PREFIX_ROWS } else { 0 };
+        if first_rows > 0 {
+            emit_until(start + first_rows);
+        }
+        if ramp {
+            emit_until(start + first_rows + NEXT);
+        }
+        emit_until(start + file.row_count);
+    }
+    parts.extend_from_slice(&splits[consumed..]);
+    parts
+}
+
 fn execution_parallelism(
     parallelism: usize,
     limit: Option<usize>,
@@ -935,6 +1034,7 @@ impl<'a> PaimonTableRead<'a> {
             update_read: false,
             defer_external_blobs: false,
             budget_split_output: false,
+            auto_blob_scan_prefix: false,
             #[cfg(feature = "internal-api")]
             shared_files: None,
         }
@@ -1052,6 +1152,42 @@ impl<'a> PaimonTableRead<'a> {
                 && super::read_execution::blob_budget_applies_to_splits(&splits, budget)
         });
         let output_budget_active = blob_output_budget.is_some();
+        let prefix = if self.auto_blob_scan_prefix
+            && output_budget_active
+            && splits.len() > 1
+            && parallelism > 1
+            && options.data_evolution_enabled()
+            && !self.update_read
+            && !include_row_kind
+            && !self.budget_split_output
+            && !resolves_views
+            && grant.is_none()
+            && self.data_predicates.is_empty()
+            && self.partition_predicate.is_none()
+            && self.row_filter_factory.is_none()
+            && options.blob_descriptor_fields().is_empty()
+        {
+            let batch = options.read_batch_size()?;
+            supports_blob_prefix(
+                &self.read_type,
+                &splits,
+                batch,
+                options.blob_output_max_buffered_bytes()?,
+            )
+            .then_some(batch)
+        } else {
+            None
+        };
+        // Speculating beyond the first file competes for range requests
+        // while later batches must wait behind the first one.
+        let (splits, parallelism) = if let Some(batch) = prefix.filter(|_| ordered) {
+            (
+                Cow::Owned(blob_prefix_parts(&splits, batch)),
+                parallelism.min(3),
+            )
+        } else {
+            (splits, parallelism)
+        };
         let independent_reads = options.data_evolution_enabled()
             && !self.budget_split_output
             && !self.update_read
@@ -1087,6 +1223,14 @@ impl<'a> PaimonTableRead<'a> {
             && self.blob_parallelism.is_none()
             && workers < MAX_TOTAL_BLOB_READS / DEFAULT_BLOB_READ_PARALLELISM;
         let factory = self.execution_factory(include_row_kind, budget, workers, allow_sparse_blob);
+        // Unordered workers may finish out of order. Keep each prefix and
+        // its remainder on the same worker under the original admission.
+        let factory: super::read_execution::SplitReader =
+            if let Some(batch) = prefix.filter(|_| !ordered && file_groups.is_none()) {
+                Arc::new(move |group, limit| factory(&blob_prefix_parts(group, batch), limit))
+            } else {
+                factory
+            };
         let stream = match file_groups {
             Some(groups) => super::read_execution::execute_file_groups(
                 groups,
@@ -1198,6 +1342,7 @@ impl<'a> PaimonTableRead<'a> {
                 update_read,
                 defer_external_blobs,
                 budget_split_output: false,
+                auto_blob_scan_prefix: false,
                 #[cfg(feature = "internal-api")]
                 shared_files: shared_files.clone(),
             };
@@ -1485,6 +1630,7 @@ impl<'a> PaimonTableRead<'a> {
                     update_read,
                     defer_external_blobs,
                     budget_split_output: false,
+                    auto_blob_scan_prefix: false,
                     #[cfg(feature = "internal-api")]
                     shared_files: None,
                 };
@@ -3426,6 +3572,152 @@ pub(super) fn pk_split_needs_merge(split: &DataSplit, dv_enabled: bool) -> bool 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn blob_scan_prefix_requires_fixed_width_companions() {
+        use crate::spec::{ArrayType, BlobType, IntType, VarCharType};
+        let splits = [payload_split(1000), payload_split(1000)];
+        let supports = |ty| {
+            let fields = [
+                DataField::new(0, "payload".into(), DataType::Blob(BlobType::new())),
+                DataField::new(1, "labels".into(), ty),
+            ];
+            supports_blob_prefix(&fields, &splits, 1024, 1 << 30)
+        };
+        let id = DataType::Int(IntType::new());
+        assert!(supports(id.clone()));
+        assert!(!supports(DataType::Array(ArrayType::new(id))));
+        assert!(!supports(DataType::VarChar(VarCharType::string_type())));
+    }
+
+    #[test]
+    fn blob_scan_prefix_respects_budget_and_heterogeneous_plans() {
+        let groups = vec![payload_split(1500); 16];
+        assert!(!supports_blob_prefix(&[], &groups, 1024, 128 << 20));
+        assert!(supports_blob_prefix(&[], &groups, 1024, 1 << 30));
+        let mut mixed = groups;
+        mixed[15] = payload_split(12);
+        assert!(!supports_blob_prefix(&[], &mixed, 1024, 1024 << 20));
+    }
+
+    #[test]
+    fn blob_scan_prefix_never_narrows_an_incremental_split() {
+        let changes = DataSplitBuilder::new()
+            .with_snapshot(1)
+            .with_partition(BinaryRow::new(0))
+            .with_bucket(0)
+            .with_bucket_path("file:/tmp/bucket-0".to_string())
+            .with_total_buckets(1)
+            .with_data_files(payload_split(1500).data_files().to_vec())
+            .with_streaming(true)
+            .build()
+            .unwrap();
+        let groups = [changes, payload_split(1500)];
+        assert!(!supports_blob_prefix(&[], &groups, 1024, 1 << 30));
+    }
+
+    #[test]
+    fn blob_scan_prefix_requires_matching_normal_files_and_checked_row_ids() {
+        let mut files = payload_split(1500).data_files().to_vec();
+        let supported = |files: &[DataFileMeta]| {
+            supports_blob_prefix(&[], &[split(files.to_vec(), false)], 1024, 1 << 30)
+        };
+        assert!(supported(&files));
+        files[0].file_name = "id.vector.parquet".into();
+        assert!(!supported(&files));
+        files[0].file_name = "data.parquet".into();
+        files[0].first_row_id = Some(0);
+        assert!(!supported(&files));
+        for file in &mut files {
+            file.first_row_id = Some(i64::MAX - 1499);
+        }
+        assert!(!supported(&files));
+    }
+
+    #[test]
+    fn blob_scan_prefix_is_bounded_to_the_first_two_files() {
+        let groups = [
+            payload_split(1003),
+            payload_split(1003),
+            payload_split(1003),
+        ];
+        let single = blob_prefix_parts(&groups[..1], 1024);
+        assert_eq!(single.len(), 3);
+        let parts = blob_prefix_parts(&groups, 1024);
+        let row_counts: Vec<_> = parts
+            .iter()
+            .map(|p| p.row_ranges().map(|r| r[0].count()))
+            .collect();
+        assert_eq!(
+            row_counts,
+            vec![Some(64), Some(256), Some(683), Some(256), Some(747), None]
+        );
+        for pair in parts[..3].windows(2) {
+            assert_eq!(
+                pair[0].row_ranges().unwrap()[0].to() + 1,
+                pair[1].row_ranges().unwrap()[0].from()
+            );
+        }
+    }
+
+    fn payload_split(rows: i64) -> DataSplit {
+        let mut files = vec![file("data.parquet", 0, None), file("data.blob", 0, None)];
+        for f in &mut files {
+            f.first_row_id = Some(42);
+            f.row_count = rows;
+        }
+        files[1].file_size = 128 << 20;
+        split(files, false)
+    }
+
+    #[test]
+    fn blob_scan_prefix_only_divides_the_first_large_group() {
+        let splits = vec![payload_split(500), payload_split(500)];
+        let output = blob_prefix_parts(&splits, 1024);
+        assert_eq!(output.len(), 3);
+        let prefix = output[0].row_ranges().unwrap();
+        let rest = output[1].row_ranges().unwrap();
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(prefix[0].from(), 42);
+        assert_eq!(prefix[0].to(), 42 + 63);
+        assert_eq!(rest[0].from(), prefix[0].to() + 1);
+        assert_eq!(rest[0].to(), 42 + 499);
+        assert_eq!(output[0].data_files(), splits[0].data_files());
+        assert!(output[2].row_ranges().is_none());
+        assert!(splits[0].row_ranges().is_none());
+    }
+
+    #[test]
+    fn blob_scan_prefix_skips_selected_small_or_misaligned_groups() {
+        use crate::table::RowRange;
+        let mut no_id = payload_split(1500).data_files().to_vec();
+        no_id[0].first_row_id = None;
+        let mut short = payload_split(1500).data_files().to_vec();
+        short[0].row_count -= 1;
+        let mut sidecar = payload_split(1500).data_files().to_vec();
+        sidecar[0].extra_files.push("data.row".into());
+        let mut tiny = payload_split(1500).data_files().to_vec();
+        tiny[1].file_size = 4096;
+        for group in [
+            split(no_id, false),
+            split(short, false),
+            split(tiny, false),
+            split(sidecar, false),
+            payload_split(20),
+            payload_split(1500).with_selected_row_ranges(vec![RowRange::new(50, 60)]),
+        ] {
+            let splits = [group, payload_split(1500)];
+            assert!(!supports_blob_prefix(&[], &splits, 1024, 1 << 30));
+        }
+        assert!(!supports_blob_prefix(&[], &[], 1024, 1 << 30));
+        assert!(!supports_blob_prefix(
+            &[],
+            &[payload_split(1500)],
+            64,
+            1 << 30
+        ));
+    }
 
     fn descriptors(values: &[Option<&str>]) -> RecordBatch {
         RecordBatch::try_from_iter([(

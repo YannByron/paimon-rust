@@ -362,6 +362,14 @@ available core, up to 4 GiB). Oversized groups run alone. Setting the budget
 explicitly also isolates groups with only unknown sizes. The budget excludes
 descriptors, decoder memory and batches held by the caller.
 
+A full scan of large aligned Parquet and managed BLOB file pairs can also
+use multiple workers when the other projected columns have fixed width.
+The default is bounded by available CPUs, the number of splits and 32.
+The first batch may contain fewer rows than the configured batch size.
+Ordered scans overlap up to three portions while preserving split order.
+Explicit `parallelism`, `read.parallelism` or `blob_parallelism` keeps the
+original split boundaries. Set `parallelism=1` for serial execution.
+
 ### Cache BLOB locations for repeated sampling
 
 For an unfiltered, row-tracked Data Evolution read, project one managed BLOB

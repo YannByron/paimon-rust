@@ -239,6 +239,25 @@ pub fn blob_read_layout(
     layout
 }
 
+/// Whether a full scan can deliver a bounded prefix from aligned BLOB pairs.
+/// Ordered streams cannot safely wait on a shared variable-width output pool.
+pub fn supports_blob_scan_prefix(read: &super::TableRead<'_>, splits: &[super::DataSplit]) -> bool {
+    let options = read.table().schema().core_options();
+    if splits.len() <= 1 || !options.data_evolution_enabled() || !read.data_predicates().is_empty()
+    {
+        return false;
+    }
+    let (Ok(batch), Ok(budget)) = (
+        options.read_batch_size(),
+        options.blob_output_max_buffered_bytes(),
+    ) else {
+        return false;
+    };
+    super::table_read::supports_blob_prefix(read.read_type(), splits, batch, budget)
+        && matches!(blob_read_layout(read, splits), BlobReadLayout::Budgeted)
+        && split_output_requirements(read, splits) == SplitOutputRequirements::FixedWidth
+}
+
 /// Authorize a mutation before external work such as starting a distributed job.
 /// Planning and each transported read still acquire their own grants.
 pub async fn authorize_update(table: &Table) -> crate::Result<()> {

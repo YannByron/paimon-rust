@@ -6867,6 +6867,195 @@ mod tests {
         );
     }
 
+    fn full_blob_scan_fixture() -> (tempfile::TempDir, Table, [DataSplit; 3]) {
+        const ROWS: usize = 1001;
+        const BYTES: usize = 36 * 1024;
+        let dir = tempdir().unwrap();
+        let parquet = dir.path().join("data.parquet");
+        let blob = dir.path().join("payload.blob");
+        write_int_parquet_file(&parquet, vec![("id", (0..ROWS as i32).collect())], None);
+
+        // Use distinct payloads and a null. The file exceeds the 32 MiB threshold.
+        let bytes: Vec<u8> = (0..BYTES + ROWS).map(|i| (i / ROWS) as u8).collect();
+        let values: Vec<_> = (0..ROWS)
+            .map(|i| (i != 127).then_some(&bytes[i..i + BYTES]))
+            .collect();
+        write_blob_file(&blob, &values);
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("payload", DataType::Blob(BlobType::new()))
+            .option("data-evolution.enabled", "true")
+            .option("row-tracking.enabled", "true")
+            .option("data-evolution.row-sidecar.max-selection-ratio", "0.5")
+            .build()
+            .unwrap();
+        let table = Table::new(
+            FileIOBuilder::new("file").build().unwrap(),
+            Identifier::new("default", "ordered_blob"),
+            local_file_path(dir.path()),
+            TableSchema::new(0, &schema),
+            None,
+        );
+        // Reuse the physical files at non-monotonic logical offsets. Ordered
+        // output must follow the caller's splits, not sorted row IDs.
+        let splits = [8000, 1000, 4000].map(|start| {
+            let file = |path: &Path, field| {
+                data_file_meta_with_path(
+                    path.file_name().unwrap().to_str().unwrap(),
+                    start,
+                    ROWS as i64,
+                    1,
+                    path.metadata().unwrap().len() as i64,
+                    Some(vec![field]),
+                )
+            };
+            DataSplitBuilder::new()
+                .with_snapshot(1)
+                .with_partition(BinaryRow::new(0))
+                .with_bucket(0)
+                .with_bucket_path(local_file_path(dir.path()))
+                .with_total_buckets(1)
+                .with_data_files(vec![file(&parquet, "id"), file(&blob, "payload")])
+                .build()
+                .unwrap()
+        });
+        (dir, table, splits)
+    }
+
+    #[tokio::test]
+    async fn unordered_blob_prefix_keeps_each_split_in_order() {
+        let (_dir, table, splits) = full_blob_scan_fixture();
+        let mut builder = table.new_read_builder();
+        builder
+            .with_projection(&["id", ROW_ID_FIELD_NAME, "payload"])
+            .unwrap();
+        let mut batches = builder
+            .new_read()
+            .unwrap()
+            .with_auto_blob_scan_prefix()
+            .with_parallelism(5)
+            .unwrap()
+            .with_ordered(false)
+            .to_arrow(&splits)
+            .unwrap();
+        let mut next_rows = std::collections::BTreeMap::new();
+        let mut lengths = vec![];
+        while let Some(batch) = batches.try_next().await.unwrap() {
+            let ids = collect_int_values(std::slice::from_ref(&batch), "id");
+            let physical = collect_long_values(std::slice::from_ref(&batch), ROW_ID_FIELD_NAME);
+            let start = physical[0] - ids[0] as i64;
+            let next = next_rows.entry(start).or_insert(0);
+            for (offset, id) in ids.iter().enumerate() {
+                assert_eq!(*id, *next);
+                assert_eq!(physical[offset], start + *id as i64);
+                *next += 1;
+            }
+            lengths.push(batch.num_rows());
+        }
+        assert_eq!(next_rows.len(), 3);
+        assert!(next_rows.values().all(|n| *n == 1001));
+        lengths.sort_unstable();
+        assert_eq!(lengths, vec![64, 64, 64, 256, 256, 256, 681, 681, 681]);
+    }
+
+    #[tokio::test]
+    async fn ordered_blob_prefix_reconstructs_each_lookahead_file() {
+        let (_dir, table, splits) = full_blob_scan_fixture();
+        let mut builder = table.new_read_builder();
+        builder
+            .with_projection(&["id", ROW_ID_FIELD_NAME, "payload"])
+            .unwrap();
+        let scan = |workers, automatic| {
+            let mut read = builder.new_read().unwrap();
+            if automatic {
+                read = read.with_auto_blob_scan_prefix();
+            }
+            read.with_parallelism(workers)
+                .unwrap()
+                .with_ordered(true)
+                .to_arrow(&splits)
+                .unwrap()
+        };
+        // A caller that already tuned parallelism keeps whole-file batches.
+        let mut explicit = scan(4, false);
+        assert_eq!(explicit.try_next().await.unwrap().unwrap().num_rows(), 1001);
+        drop(explicit);
+        let mut serial = scan(1, true);
+        let mut parallel = scan(4, true);
+        for chunks in [&[64usize, 256, 681][..], &[256, 745][..], &[1001][..]] {
+            let expected = serial.try_next().await.unwrap().unwrap();
+            let mut pos = 0;
+            for &n in chunks {
+                let actual = parallel.try_next().await.unwrap().unwrap();
+                assert_eq!(actual.num_rows(), n);
+                assert!(actual == expected.slice(pos, n));
+                pos += n;
+            }
+            assert_eq!(pos, expected.num_rows());
+        }
+        assert!(serial.try_next().await.unwrap().is_none());
+        assert!(parallel.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ordered_blob_prefix_allows_early_stop_and_respects_limits() {
+        let (_dir, table, mut splits) = full_blob_scan_fixture();
+        // A missing file beyond the first window must not prevent an early
+        // consumer from taking a batch and closing the stream.
+        let mut files = splits[1].data_files().to_vec();
+        files[0].file_name = "unavailable.parquet".into();
+        splits[1] = splits[1].for_data_evolution_files(files);
+        let mut builder = table.new_read_builder();
+        let read = |builder: &crate::table::ReadBuilder<'_>| {
+            builder
+                .new_read()
+                .unwrap()
+                .with_auto_blob_scan_prefix()
+                .with_parallelism(5)
+                .unwrap()
+                .with_ordered(true)
+                .to_arrow(&splits)
+                .unwrap()
+        };
+        let mut stream = read(&builder);
+        let batch = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            collect_int_values(&[batch], "id"),
+            (0..64).collect::<Vec<_>>()
+        );
+        drop(stream);
+
+        builder.with_limit(150);
+        let mut limited = read(&builder);
+        let batch = limited.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            collect_int_values(&[batch], "id"),
+            (0..150).collect::<Vec<_>>()
+        );
+        assert!(limited.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ordered_blob_prefix_does_not_trigger_sparse_row_sidecar_reads() {
+        let (_dir, table, mut splits) = full_blob_scan_fixture();
+        let mut files = splits[0].data_files().to_vec();
+        // A user selection of 64 rows would open this absent sidecar.
+        // Internal scheduling must not turn a full scan into such a selection.
+        files[0].extra_files.push("missing.row".to_string());
+        splits[0] = splits[0].for_data_evolution_files(files);
+        let read = TableRead::new(&table, table.schema().fields().to_vec(), vec![])
+            .with_auto_blob_scan_prefix()
+            .with_parallelism(4)
+            .unwrap()
+            .with_ordered(true);
+        let mut stream = read.to_arrow(&splits).unwrap();
+        let mut rows = 0;
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 3 * 1001);
+    }
+
     #[tokio::test]
     async fn test_single_blob_sequence_group_yields_before_opening_next_file() {
         let tempdir = tempdir().unwrap();
