@@ -1438,7 +1438,13 @@ const DEFAULT_BLOB_SPLIT_PARALLELISM: usize = 32;
 #[derive(Debug, PartialEq, Eq)]
 struct SplitPolicy {
     workers: usize,
-    budget_strings: bool,
+    output: SplitOutputRequirements,
+}
+
+#[derive(Clone, Copy)]
+enum ReadMode {
+    Stream { include_row_kind: bool },
+    Gather,
 }
 
 fn default_split_policy(
@@ -1446,21 +1452,21 @@ fn default_split_policy(
     splits: &[DataSplit],
     filtered: bool,
     limit: Option<usize>,
+    mode: ReadMode,
 ) -> SplitPolicy {
     let serial = SplitPolicy {
         workers: 1,
-        budget_strings: false,
+        output: SplitOutputRequirements::Unbudgeted,
     };
     if limit.is_some() || splits.len() <= 1 {
         return serial;
     }
     // RowIdReadIndex and index lookups can restrict rows directly on the
     // splits, without a residual predicate. Keep full and mixed scans serial.
-    if !filtered
-        && !splits
-            .iter()
-            .all(|split| split.row_ranges().is_some_and(|ranges| !ranges.is_empty()))
-    {
+    let selected = splits
+        .iter()
+        .all(|split| split.row_ranges().is_some_and(|ranges| !ranges.is_empty()));
+    if !filtered && !selected {
         return serial;
     }
     let cap = match blob_read_layout(read, splits) {
@@ -1470,14 +1476,16 @@ fn default_split_policy(
         }
         BlobReadLayout::NoBlob | BlobReadLayout::Unknown => return serial,
     };
-    let budget_strings = match split_output_requirements(read, splits) {
-        SplitOutputRequirements::Unbudgeted => return serial,
-        SplitOutputRequirements::Strings => true,
-        SplitOutputRequirements::FixedWidth => false,
-    };
+    let output = split_output_requirements(read, splits);
+    if output == SplitOutputRequirements::Unbudgeted
+        || (output == SplitOutputRequirements::IntegerArrays
+            && !(selected && matches!(mode, ReadMode::Gather)))
+    {
+        return serial;
+    }
     SplitPolicy {
         workers: splits.len().min(cap),
-        budget_strings,
+        output,
     }
 }
 
@@ -1539,7 +1547,9 @@ impl PyTableRead {
             splits,
             parallelism,
             blob_parallelism,
-            row_kind.is_some(),
+            ReadMode::Stream {
+                include_row_kind: row_kind.is_some(),
+            },
         )?;
         self.project_output(PyRecordBatchReader::from_stream(stream), row_kind)
     }
@@ -1551,9 +1561,13 @@ impl PyTableRead {
         splits: &[DataSplit],
         parallelism: Option<usize>,
         blob_parallelism: Option<usize>,
-        include_row_kind: bool,
+        mode: ReadMode,
     ) -> PyResult<(SchemaRef, ArrowRecordBatchStream)> {
         py.detach(|| {
+            let include_row_kind = match mode {
+                ReadMode::Stream { include_row_kind } => include_row_kind,
+                ReadMode::Gather => self.include_row_kind,
+            };
             if let Some(workers) = blob_parallelism {
                 read = read.with_blob_parallelism(workers).map_err(to_py_err)?;
             }
@@ -1566,11 +1580,16 @@ impl PyTableRead {
                     splits,
                     self.config.filter.is_some(),
                     self.config.limit,
+                    mode,
                 );
-                let read = if policy.budget_strings {
-                    read.with_split_output_budget()
-                } else {
-                    read
+                let read = match policy.output {
+                    // Only selected gathers can reach this branch. They restore request
+                    // order by row ID, so a ready split can release its budget first.
+                    SplitOutputRequirements::IntegerArrays => {
+                        read.with_ordered(false).with_split_output_budget()
+                    }
+                    SplitOutputRequirements::Strings => read.with_split_output_budget(),
+                    _ => read,
                 };
                 (read, policy.workers)
             };
@@ -1647,7 +1666,7 @@ impl PyTableRead {
             splits,
             parallelism,
             blob_parallelism,
-            self.include_row_kind,
+            ReadMode::Gather,
         )?;
         let column = schema
             .index_of(ROW_ID_FIELD_NAME)
@@ -3116,9 +3135,13 @@ mod tests {
         )
     }
 
+    const STREAM: ReadMode = ReadMode::Stream {
+        include_row_kind: false,
+    };
+
     fn all_columns_parallelism(table: &Table, splits: &[DataSplit], filtered: bool) -> usize {
         let read = table.new_read_builder().new_read().unwrap();
-        default_split_policy(&read, splits, filtered, None).workers
+        default_split_policy(&read, splits, filtered, None, STREAM).workers
     }
 
     #[test]
@@ -3167,9 +3190,9 @@ mod tests {
             let mut builder = table.new_read_builder();
             builder.with_projection(projection).unwrap();
             let read = builder.new_read().unwrap();
-            let policy = default_split_policy(&read, &splits, true, None);
+            let policy = default_split_policy(&read, &splits, true, None, STREAM);
             assert_eq!(
-                policy.budget_strings,
+                policy.output == SplitOutputRequirements::Strings,
                 projection.contains(&"caption") || projection.contains(&"tags")
             );
             policy.workers
@@ -3215,7 +3238,7 @@ mod tests {
                 let read = builder.new_read().unwrap();
                 let blob = policy_file("image.blob", 1024, Some(&["image"]));
                 let split = policy_split(vec![file, blob]);
-                default_split_policy(&read, &[split.clone(), split], true, None)
+                default_split_policy(&read, &[split.clone(), split], true, None, STREAM)
             };
             let narrow = &["id", "image"];
             let parquet = policy_file("data.parquet", 1024, Some(&["id", "caption", "samples"]));
@@ -3223,14 +3246,14 @@ mod tests {
                 policy(narrow, "id", parquet.clone()),
                 SplitPolicy {
                     workers: 2,
-                    budget_strings: false
+                    output: SplitOutputRequirements::FixedWidth
                 }
             );
             assert_eq!(
                 policy(narrow, "caption", parquet.clone()),
                 SplitPolicy {
                     workers: 2,
-                    budget_strings: true
+                    output: SplitOutputRequirements::Strings
                 }
             );
             assert_eq!(
@@ -3241,7 +3264,7 @@ mod tests {
                 policy(&["region", "image"], "id", parquet.clone()),
                 SplitPolicy {
                     workers: 2,
-                    budget_strings: true
+                    output: SplitOutputRequirements::Strings
                 }
             );
             // Full-record readers decode caption even when only id and image are requested.
@@ -3381,6 +3404,40 @@ mod tests {
     }
 
     #[test]
+    fn only_selected_row_id_gathers_budget_integer_arrays() {
+        let schema = Schema::builder()
+            .column(
+                "labels",
+                DataType::Array(ArrayType::new(DataType::Int(IntType::new()))),
+            )
+            .column("image", DataType::Blob(BlobType::new()))
+            .option("data-evolution.enabled", "true")
+            .option("row-tracking.enabled", "true")
+            .build()
+            .unwrap();
+        let table = policy_table(TableSchema::new(0, &schema));
+        let read = table.new_read_builder().new_read().unwrap();
+        let files = vec![
+            policy_file("labels.parquet", 1024, Some(&["labels"])),
+            policy_file("image.blob", 1024, Some(&["image"])),
+        ];
+        let split = policy_split_builder(files.clone())
+            .with_row_ranges(vec![RowRange::new(0, 0)])
+            .build()
+            .unwrap();
+        let splits = [split.clone(), split.clone()];
+        let policy = default_split_policy(&read, &splits, false, None, ReadMode::Gather);
+        assert_eq!(policy.workers, 2);
+        assert_eq!(policy.output, SplitOutputRequirements::IntegerArrays);
+        assert_eq!(all_columns_parallelism(&table, &splits, false), 1);
+        let limited = default_split_policy(&read, &splits, false, Some(1), ReadMode::Gather);
+        assert_eq!(limited.workers, 1);
+        let mixed = [split, policy_split(files)];
+        let filtered = default_split_policy(&read, &mixed, true, None, ReadMode::Gather);
+        assert_eq!(filtered.workers, 1);
+    }
+
+    #[test]
     fn row_id_selections_share_the_filtered_blob_worker_policy() {
         let table = policy_table(policy_blob_schema());
         let split = |start, bytes| {
@@ -3395,7 +3452,7 @@ mod tests {
         assert_eq!(all_columns_parallelism(&table, &selected[..1], false), 1);
         let read = table.new_read_builder().new_read().unwrap();
         assert_eq!(
-            default_split_policy(&read, &selected, false, Some(1)).workers,
+            default_split_policy(&read, &selected, false, Some(1), STREAM).workers,
             1
         );
         let mixed = [selected[0].clone(), index.splits()[1].clone()];

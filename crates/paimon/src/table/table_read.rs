@@ -275,7 +275,7 @@ impl<'a> TableRead<'a> {
         self
     }
 
-    /// Bound estimated Parquet byte-array output for automatic split reads.
+    /// Bound estimated Parquet string and integer-list output for automatic split reads.
     /// Unsupported layouts and ordered reads stay serial.
     #[cfg(any(test, feature = "internal-api"))]
     #[doc(hidden)]

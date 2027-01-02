@@ -2541,6 +2541,35 @@ def test_preload_managed_blob_descriptors(tmp_path):
         read.preload_blob_descriptors(RowIdReadIndex(splits * 2), 4096)
 
 
+def test_row_id_gather_with_integer_labels_and_blobs(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (payload BLOB, labels INT[]) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'data-evolution.write-cols-optimization.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    schema = pa.schema([("payload", pa.large_binary()), ("labels", pa.list_(pa.int32()))])
+    for labels in ([None, []], [[7, None], [8, 9]]):
+        builder = table.new_batch_write_builder()
+        writer = builder.new_write()
+        writer.write_arrow(pa.record_batch([[b"a", b"b"], labels], schema=schema))
+        builder.new_commit().commit(writer.prepare_commit())
+
+    builder = table.new_read_builder()
+    ids = pa.array([3, 1, 0, 2, 3])
+    plan = RowIdReadIndex(builder.new_scan().plan()).select(ids, exact=True)
+    assert len(plan) == 2
+    read = builder.new_read()
+    for workers in (None, 1):
+        result = pa.RecordBatchReader.from_stream(read.read_row_ids(plan, ids, parallelism=workers)).read_all()
+        assert result.to_pydict() == {
+            "payload": [b"b", b"b", b"a", b"a", b"b"],
+            "labels": [[8, 9], [], None, [7, None], [8, 9]],
+        }
+
+
 @pytest.mark.parametrize("method", ["read", "read_arrow"])
 @pytest.mark.parametrize("descriptors", [False, True])
 @pytest.mark.parametrize("ordered", [False, True])

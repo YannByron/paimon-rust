@@ -30,7 +30,9 @@ pub enum SplitOutputRequirements {
     FixedWidth,
     /// The reader needs a budget for decoded strings and their offsets.
     Strings,
-    /// BLOB and string accounting alone cannot cover this read.
+    /// The reader also needs to reserve repeated integer values and list offsets.
+    IntegerArrays,
+    /// The available output estimates cannot cover this read.
     Unbudgeted,
 }
 
@@ -152,10 +154,12 @@ fn field_requirements(fields: &[DataField]) -> SplitOutputRequirements {
             DataType::Row(_) if crate::spec::is_map_selected_keys_field(field) => Unbudgeted,
             DataType::Row(row) => field_requirements(row.fields()),
             DataType::Char(_) | DataType::VarChar(_) => Strings,
-            // String accounting covers repeated strings and their offsets,
-            // but not repeated numeric values or arbitrary MAP keys.
             DataType::Array(array) => match array.element_type() {
                 DataType::Char(_) | DataType::VarChar(_) => Strings,
+                DataType::TinyInt(_)
+                | DataType::SmallInt(_)
+                | DataType::Int(_)
+                | DataType::BigInt(_) => IntegerArrays,
                 _ => Unbudgeted,
             },
             DataType::Map(_)
@@ -238,7 +242,7 @@ mod tests {
             (string(), Strings),
             (
                 DataType::Array(ArrayType::new(DataType::Int(IntType::new()))),
-                Unbudgeted,
+                IntegerArrays,
             ),
         ] {
             let table = table(DataType::Row(RowType::new(vec![
@@ -516,7 +520,21 @@ mod tests {
             requirements(DataType::Array(ArrayType::new(string()))),
             Strings
         );
+        for element in [
+            DataType::TinyInt(crate::spec::TinyIntType::new()),
+            DataType::SmallInt(crate::spec::SmallIntType::new()),
+            DataType::Int(IntType::new()),
+            DataType::BigInt(crate::spec::BigIntType::new()),
+        ] {
+            assert_eq!(
+                requirements(DataType::Array(ArrayType::new(element))),
+                IntegerArrays
+            );
+        }
         for ty in [
+            DataType::Array(ArrayType::new(DataType::Array(ArrayType::new(
+                DataType::Int(IntType::new()),
+            )))),
             DataType::Array(ArrayType::new(DataType::Float(FloatType::new()))),
             DataType::Array(ArrayType::new(blob.clone())),
             DataType::Map(MapType::new(string(), blob)),

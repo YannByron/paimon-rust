@@ -357,6 +357,13 @@ when a filter is set or every split has a row selection. These use up to
 Set `parallelism` to override the worker count and `ordered=True` to preserve
 split order.
 
+When every split has a row selection, `read_row_ids()` can read integer
+arrays alongside managed BLOBs in parallel. This requires one Parquet
+file and dedicated BLOB files per split. The reader estimates the expanded
+arrays against the existing 32 MiB split output budget. An oversized split
+runs alone. The final result, gathered in request order, can exceed this
+budget.
+
 Known-size BLOBs share `read.blob.output.max-buffered-bytes` (512 MiB per
 available core, up to 4 GiB). Oversized groups run alone. Setting the budget
 explicitly also isolates groups with only unknown sizes. The budget excludes

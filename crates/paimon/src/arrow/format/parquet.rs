@@ -1313,16 +1313,16 @@ impl FormatFileReader for ParquetFormatReader {
         });
         if let Some(budget) = &self.read_budget {
             let metadata = batch_stream_builder.metadata();
-            // A partially selected group can still decode its entire string column.
+            // A partial selection can still decode an entire string or list column.
             budget
                 .reserve_split_output(|| match &selected_row_groups {
-                    Some(groups) => projected_byte_array_bytes(
+                    Some(groups) => projected_split_output_bytes(
                         groups
                             .iter()
                             .map(|(index, _, _)| metadata.row_group(*index)),
                         &memory_mask,
                     ),
-                    None => projected_byte_array_bytes(metadata.row_groups(), &memory_mask),
+                    None => projected_split_output_bytes(metadata.row_groups(), &memory_mask),
                 })
                 .await?;
         }
@@ -1764,21 +1764,41 @@ fn read_type_projection_mask(
 // split exclusive access even when the decoder reads one group at a time.
 // Dictionary pages may store a repeated string just once. Count the
 // expanded values and offsets, treating missing size statistics as exclusive.
-fn projected_byte_array_bytes<'a>(
+fn projected_split_output_bytes<'a>(
     groups: impl IntoIterator<Item = &'a RowGroupMetaData>,
     projection: &ProjectionMask,
 ) -> u64 {
     let mut bytes = 0u64;
     for group in groups {
         for (index, column) in group.columns().iter().enumerate() {
-            if !projection.leaf_included(index)
-                || column.column_type() != parquet::basic::Type::BYTE_ARRAY
-            {
+            if !projection.leaf_included(index) {
                 continue;
             }
             let Ok(values) = u64::try_from(column.num_values()) else {
                 return u64::MAX;
             };
+            if column.column_type() != parquet::basic::Type::BYTE_ARRAY {
+                let repetition = column.column_descr().max_rep_level();
+                if repetition == 0 {
+                    continue;
+                }
+                // Each list, even a null or empty one, has at least one level
+                // entry. Use their count to bound child values, parent offsets
+                // and both validity bitmaps. Inconsistent counts run alone.
+                if group.num_rows() < 0 || column.num_values() < group.num_rows() {
+                    return u64::MAX;
+                }
+                let width = match (repetition, column.column_type()) {
+                    (1, parquet::basic::Type::INT32) => 4,
+                    (1, parquet::basic::Type::INT64) => 8,
+                    _ => return u64::MAX,
+                };
+                bytes = bytes
+                    .saturating_add(values.saturating_mul(width))
+                    .saturating_add(values.saturating_add(1).saturating_mul(4))
+                    .saturating_add(values.div_ceil(8).saturating_mul(2));
+                continue;
+            }
             if values == 0 {
                 continue;
             }
@@ -4699,8 +4719,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn split_output_counts_repeated_integers_including_empty_and_null_lists() {
+        use super::{projected_split_output_bytes, ProjectionMask};
+        use arrow_array::{
+            types::{Int32Type, Int64Type},
+            ListArray,
+        };
+
+        let labels = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some(vec![Some(1); 128]),
+            Some(vec![]),
+            None,
+        ]);
+        let ids = ListArray::from_iter_primitive::<Int64Type, _, _>([
+            Some(vec![Some(1), None]),
+            Some(vec![]),
+            None,
+        ]);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+            ),
+            ("labels", Arc::new(labels) as arrow_array::ArrayRef),
+            ("ids", Arc::new(ids) as arrow_array::ArrayRef),
+        ])
+        .unwrap();
+        let mut data = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let meta = load_metadata_with_page_index(&data, false);
+        let ids = ProjectionMask::leaves(meta.file_metadata().schema_descr(), [0]);
+        assert_eq!(projected_split_output_bytes(meta.row_groups(), &ids), 0);
+        // Empty and null lists each contribute a level entry.
+        assert_eq!(meta.row_group(0).column(1).num_values(), 130);
+        assert_eq!(meta.row_group(0).column(2).num_values(), 4);
+        let int_bytes = 130 * 4 + 131 * 4 + 2 * 17;
+        let bigint_bytes = 4 * 8 + 5 * 4 + 2;
+        assert_eq!(
+            projected_split_output_bytes(meta.row_groups(), &ProjectionMask::all()),
+            int_bytes + bigint_bytes
+        );
+        let estimate = |count| {
+            let mut group = meta.row_group(0).clone();
+            group.columns_mut()[1] = meta
+                .row_group(0)
+                .column(1)
+                .clone()
+                .into_builder()
+                .set_num_values(count)
+                .build()
+                .unwrap();
+            projected_split_output_bytes([&group], &ProjectionMask::all())
+        };
+        for count in [-1, 0, 2, i64::MAX] {
+            assert_eq!(estimate(count), u64::MAX);
+        }
+        // Even a single selected row may have an oversized label list.
+        let pool = ReadBudget::split_output_pool();
+        let capacity = pool.available_permits();
+        let budget = ReadBudget::default().for_split(pool.clone());
+        budget
+            .reserve_split_output(|| estimate(8 * 1024 * 1024))
+            .await
+            .unwrap();
+        assert_eq!(pool.available_permits(), 0);
+        drop(budget);
+        assert_eq!(pool.available_permits(), capacity);
+    }
+
+    #[tokio::test]
     async fn split_output_counts_expanded_strings_only_for_selected_leaves() {
-        use super::{projected_byte_array_bytes, ProjectionMask};
+        use super::{projected_split_output_bytes, ProjectionMask};
         let value = "x".repeat(4096);
         let batch = RecordBatch::try_from_iter([
             (
@@ -4720,10 +4812,10 @@ mod tests {
         writer.close().unwrap();
         let meta = load_metadata_with_page_index(&data, false);
         let ids = ProjectionMask::leaves(meta.file_metadata().schema_descr(), [0]);
-        assert_eq!(projected_byte_array_bytes(meta.row_groups(), &ids), 0);
+        assert_eq!(projected_split_output_bytes(meta.row_groups(), &ids), 0);
         assert!(meta.row_group(0).column(1).uncompressed_size() < 128 * 4096);
         assert_eq!(
-            projected_byte_array_bytes(meta.row_groups(), &ProjectionMask::all()),
+            projected_split_output_bytes(meta.row_groups(), &ProjectionMask::all()),
             128 * 4096 + 129 * 4
         );
         let column = meta.row_group(0).column(1);
@@ -4739,7 +4831,7 @@ mod tests {
                 .build()
                 .unwrap();
             assert_eq!(
-                projected_byte_array_bytes([&group], &ProjectionMask::all()),
+                projected_split_output_bytes([&group], &ProjectionMask::all()),
                 expected
             );
         }
